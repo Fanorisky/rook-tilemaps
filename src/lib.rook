@@ -1,0 +1,810 @@
+//! Load maps from Tiled (JSON) and LDtk into plain data.
+import bytes
+import collections
+import core
+import encoding
+import json
+import math
+import strings
+
+private const FlipX = 0x80000000
+private const FlipY = 0x40000000
+private const FlipDiagonal = 0x20000000
+private const MaxCells = 16777216
+
+/// Custom values from the editor.
+class Properties {
+    var values = collections.Map<String, json.Value>()
+
+    fn has(name: String) -> Bool { return this.values.contains(name) }
+    fn text(name: String, fallback: String = "") -> String {
+        return match core.valueOr(this.values.get(name), json.Value.Null) {
+            Text(value) => value
+            _ => fallback
+        }
+    }
+    fn integer(name: String, fallback: Int = 0) -> Int {
+        return match json.asInt(core.valueOr(this.values.get(name), json.Value.Null)) {
+            Ok(value) => value
+            Err(_) => fallback
+        }
+    }
+    fn number(name: String, fallback: Float = 0) -> Float {
+        return match json.asFloat(core.valueOr(this.values.get(name), json.Value.Null)) {
+            Ok(value) => value
+            Err(_) => fallback
+        }
+    }
+    fn flag(name: String, fallback: Bool = false) -> Bool {
+        return match core.valueOr(this.values.get(name), json.Value.Null) {
+            Boolean(value) => value
+            _ => fallback
+        }
+    }
+}
+
+/// An image cut into tiles. Tile IDs of the map start at `first`.
+class Tileset {
+    var first: Int
+    var name: String = ""
+    var image: String = ""
+    var tileWidth: Int = 0
+    var tileHeight: Int = 0
+    var columns: Int = 0
+    var count: Int = 0
+    var margin: Int = 0
+    var spacing: Int = 0
+    /// The file of a Tiled tileset that `Map.addTileset` still has to add.
+    var source: String = ""
+    var properties = Properties()
+    /// Properties of single tiles, by their number inside the tileset from 0.
+    var tiles = collections.Map<Int, Properties>()
+}
+
+/// Tile IDs from left to right in each row. 0 is an empty cell.
+class TileLayer {
+    var name: String
+    var width: Int
+    var height: Int
+    var cells: [Int]
+    /// 1 flips a cell horizontally, 2 vertically, and 4 swaps x and y first. Empty when no
+    /// cell is flipped.
+    var flips: [Int] = []
+    var tileWidth: Int = 0
+    var tileHeight: Int = 0
+    var offsetX: Float = 0
+    var offsetY: Float = 0
+    var opacity: Float = 1
+    var visible: Bool = true
+    var properties = Properties()
+
+    fn at(x: Int, y: Int) -> Int {
+        if x < 0 || y < 0 || x >= this.width || y >= this.height { return 0 }
+        return this.cells[y * this.width + x]
+    }
+
+    /// The cells that use one tileset, numbered from 1 as Castrel's `TileLayer.load` expects.
+    fn using(tileset: Tileset) -> [Int] {
+        let result: [Int] = []
+        for id in this.cells {
+            let local = id - tileset.first + 1
+            if id > 0 && local > 0 && local <= tileset.count { result.push(local) }
+            else { result.push(0) }
+        }
+        return result
+    }
+}
+
+/// Something placed freely on the map, in pixels from the top left corner of the map.
+class Entity {
+    var id: String
+    var name: String
+    var kind: String
+    var x: Float
+    var y: Float
+    var width: Float = 0
+    var height: Float = 0
+    /// Degrees clockwise around the position.
+    var rotation: Float = 0
+    /// box, point, ellipse, polygon, polyline, tile, or text.
+    var shape: String = "box"
+    /// Corners of a polygon or polyline, relative to the position.
+    var points: [(Float, Float)] = []
+    /// The tile ID of a tile object. Tiled places these by their bottom left corner.
+    var tile: Int = 0
+    var text: String = ""
+    var visible: Bool = true
+    var properties = Properties()
+}
+
+class EntityLayer {
+    var name: String
+    var entities: [Entity] = []
+    var visible: Bool = true
+    var properties = Properties()
+}
+
+/// The layers of one map or level, from back to front.
+class Map {
+    var name: String = ""
+    var width: Int = 0
+    var height: Int = 0
+    var tileWidth: Int = 0
+    var tileHeight: Int = 0
+    /// The position of an LDtk level in its world, in pixels.
+    var worldX: Int = 0
+    var worldY: Int = 0
+    var orientation: String = "orthogonal"
+    var tilesets: [Tileset] = []
+    var layers: [TileLayer] = []
+    var entityLayers: [EntityLayer] = []
+    var properties = Properties()
+
+    fn layer(name: String) -> core.Option<TileLayer> {
+        for layer in this.layers { if layer.name == name { return Some(layer) } }
+        return None
+    }
+
+    /// Every entity of one kind, in all layers.
+    fn entities(kind: String) -> [Entity] {
+        let result: [Entity] = []
+        for layer in this.entityLayers {
+            for entity in layer.entities { if entity.kind == kind { result.push(entity) } }
+        }
+        return result
+    }
+
+    /// The tileset that holds a tile ID.
+    fn tileset(id: Int) -> core.Option<Tileset> {
+        for tileset in this.tilesets {
+            if id >= tileset.first && id < tileset.first + tileset.count { return Some(tileset) }
+        }
+        return None
+    }
+
+    /// The properties of the tile in a cell. Empty when it has none.
+    fn tileProperties(id: Int) -> Properties {
+        return match this.tileset(id) {
+            Some(tileset) => core.valueOr(tileset.tiles.get(id - tileset.first), Properties())
+            None => Properties()
+        }
+    }
+
+    /// Tileset files that the map refers to and that have not been added.
+    fn missing() -> [String] {
+        let result: [String] = []
+        for tileset in this.tilesets { if tileset.source != "" { result.push(tileset.source) } }
+        return result
+    }
+
+    /// Add the text of a tileset file (`.tsj`) that `missing` lists.
+    fn addTileset(source: String, text: String) -> core.Result<Int, String> {
+        let data = json.decode<TiledTileset>(text)?
+        for i in 0..this.tilesets.length {
+            if this.tilesets[i].source == source {
+                data.firstgid = this.tilesets[i].first
+                this.tilesets[i] = tiledTileset(data)?
+            }
+        }
+        return Ok(this.missing().length)
+    }
+}
+
+// The parts of the Tiled format that the loader reads.
+
+private struct TiledProperty {
+    var name: String
+    var value: json.Value
+}
+
+private struct TiledTile {
+    var id: Int
+    var properties: [TiledProperty] = []
+}
+
+private struct TiledTileset {
+    var firstgid: Int = 1
+    var source: String = ""
+    var name: String = ""
+    var image: String = ""
+    var tilewidth: Int = 0
+    var tileheight: Int = 0
+    var columns: Int = 0
+    var tilecount: Int = 0
+    var margin: Int = 0
+    var spacing: Int = 0
+    var tiles: [TiledTile] = []
+    var properties: [TiledProperty] = []
+}
+
+private struct TiledPoint {
+    var x: Float
+    var y: Float
+}
+
+private struct TiledText {
+    var text: String = ""
+}
+
+private struct TiledObject {
+    var id: Int = 0
+    var name: String = ""
+    var type: String = ""
+    var x: Float = 0
+    var y: Float = 0
+    var width: Float = 0
+    var height: Float = 0
+    var rotation: Float = 0
+    var visible: Bool = true
+    var gid: Int = 0
+    var point: Bool = false
+    var ellipse: Bool = false
+    var polygon: [TiledPoint] = []
+    var polyline: [TiledPoint] = []
+    var text: core.Option<TiledText>
+    var template: String = ""
+    var properties: [TiledProperty] = []
+}
+
+private struct TiledChunk {
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+    var data: json.Value
+}
+
+private struct TiledLayer {
+    var name: String = ""
+    var type: String
+    var width: Int = 0
+    var height: Int = 0
+    var offsetx: Float = 0
+    var offsety: Float = 0
+    var opacity: Float = 1
+    var visible: Bool = true
+    var encoding: String = "csv"
+    var compression: String = ""
+    var data: json.Value = json.Value.Null
+    var chunks: [TiledChunk] = []
+    var objects: [TiledObject] = []
+    var layers: [json.Value] = []
+    var properties: [TiledProperty] = []
+}
+
+private struct TiledMap {
+    var width: Int
+    var height: Int
+    var tilewidth: Int
+    var tileheight: Int
+    var infinite: Bool = false
+    var orientation: String = "orthogonal"
+    var tilesets: [TiledTileset] = []
+    var layers: [TiledLayer] = []
+    var properties: [TiledProperty] = []
+}
+
+private fn tiledProperties(items: [TiledProperty]) -> Properties {
+    let result = Properties()
+    for item in items { result.values.set(item.name, item.value) }
+    return result
+}
+
+private fn tiledTileset(data: TiledTileset) -> core.Result<Tileset, String> {
+    if data.firstgid < 1 || data.tilecount < 0 { return Err("${data.name}: invalid tileset") }
+    let result = Tileset(data.firstgid, data.name, data.image, data.tilewidth, data.tileheight,
+        data.columns, data.tilecount, data.margin, data.spacing, data.source,
+        tiledProperties(data.properties))
+    for tile in data.tiles { result.tiles.set(tile.id, tiledProperties(tile.properties)) }
+    return Ok(result)
+}
+
+private fn cellCount(width: Int, height: Int) -> core.Result<Int, String> {
+    if width < 0 || height < 0 || (width > 0 && height > MaxCells / width) {
+        return Err("invalid layer size ${width}x${height}")
+    }
+    return Ok(width * height)
+}
+
+private fn tiledCells(data: json.Value, layer: TiledLayer, count: Int) -> core.Result<[Int], String> {
+    var cells: [Int] = []
+    match data {
+        Text(text) => {
+            if layer.encoding != "base64" { return Err("unknown encoding ${layer.encoding}") }
+            if layer.compression != "" {
+                return Err("compressed layers are not supported. Set the tile layer format to CSV or uncompressed Base64")
+            }
+            let raw = encoding.fromBase64(text)?
+            if raw.length != count * 4 { return Err("expected ${count} cells") }
+            for i in 0..count {
+                cells.push(bytes.get(raw, i * 4) | bytes.get(raw, i * 4 + 1) << 8 |
+                    bytes.get(raw, i * 4 + 2) << 16 | bytes.get(raw, i * 4 + 3) << 24)
+            }
+        }
+        _ => { cells = json.fromValue<[Int]>(data)? }
+    }
+    if cells.length != count { return Err("expected ${count} cells, not ${cells.length}") }
+    return Ok(cells)
+}
+
+// Tiled keeps the flips of a tile in the highest bits of its ID.
+private fn splitFlips(layer: TileLayer) {
+    var flipped = false
+    for id in layer.cells { if id >= FlipDiagonal { flipped = true; break } }
+    if !flipped { return }
+    for i in 0..layer.cells.length {
+        let id = layer.cells[i]
+        layer.flips.push((id >> 31 & 1) | (id >> 30 & 1) << 1 | (id >> 29 & 1) << 2)
+        layer.cells[i] = id & 0x0fffffff
+    }
+}
+
+private fn tiledTiles(layer: TiledLayer, map: Map) -> core.Result<TileLayer, String> {
+    var width = layer.width
+    var height = layer.height
+    var cells: [Int] = []
+    var left = 0
+    var top = 0
+    if layer.chunks.length == 0 {
+        if layer.data == json.Value.Null { width = 0; height = 0 }
+        else { cells = tiledCells(layer.data, layer, cellCount(width, height)?)? }
+    } else {
+        // An infinite map stores blocks around the origin.
+        left = layer.chunks[0].x
+        top = layer.chunks[0].y
+        var right = left
+        var bottom = top
+        for chunk in layer.chunks {
+            left = math.minInt(left, chunk.x)
+            top = math.minInt(top, chunk.y)
+            right = math.maxInt(right, chunk.x + chunk.width)
+            bottom = math.maxInt(bottom, chunk.y + chunk.height)
+        }
+        width = right - left
+        height = bottom - top
+        for _ in 0..cellCount(width, height)? { cells.push(0) }
+        for chunk in layer.chunks {
+            let block = tiledCells(chunk.data, layer, cellCount(chunk.width, chunk.height)?)?
+            for y in 0..chunk.height {
+                let row = (chunk.y - top + y) * width + chunk.x - left
+                for x in 0..chunk.width { cells[row + x] = block[y * chunk.width + x] }
+            }
+        }
+    }
+    let result = TileLayer(layer.name, width, height, cells)
+    splitFlips(result)
+    result.tileWidth = map.tileWidth
+    result.tileHeight = map.tileHeight
+    result.offsetX = layer.offsetx + left * map.tileWidth
+    result.offsetY = layer.offsety + top * map.tileHeight
+    result.opacity = layer.opacity
+    result.visible = layer.visible
+    result.properties = tiledProperties(layer.properties)
+    return Ok(result)
+}
+
+private fn tiledEntity(item: TiledObject, layer: TiledLayer) -> core.Result<Entity, String> {
+    if item.template != "" {
+        return Err("object ${item.id}: templates are not supported. Detach the template in Tiled")
+    }
+    let result = Entity(str(item.id), item.name, item.type, item.x + layer.offsetx,
+        item.y + layer.offsety, item.width, item.height, item.rotation)
+    var corners = item.polygon
+    if item.point { result.shape = "point" }
+    else if item.ellipse { result.shape = "ellipse" }
+    else if item.polygon.length > 0 { result.shape = "polygon" }
+    else if item.polyline.length > 0 { result.shape = "polyline"; corners = item.polyline }
+    else if item.gid != 0 { result.shape = "tile"; result.tile = item.gid & 0x0fffffff }
+    for corner in corners { result.points.push((corner.x, corner.y)) }
+    match item.text {
+        Some(text) => { result.shape = "text"; result.text = text.text }
+        None => {}
+    }
+    result.visible = item.visible
+    result.properties = tiledProperties(item.properties)
+    return Ok(result)
+}
+
+private fn addTiledLayers(layers: [TiledLayer], map: Map, depth: Int) -> core.Result<Int, String> {
+    if depth > 32 { return Err("too many nested groups") }
+    for layer in layers {
+        if layer.type == "group" {
+            // A group passes its settings on to the layers inside.
+            let inner: [TiledLayer] = []
+            for value in layer.layers {
+                let item = json.fromValue<TiledLayer>(value)?
+                item.offsetx += layer.offsetx
+                item.offsety += layer.offsety
+                item.opacity *= layer.opacity
+                item.visible = item.visible && layer.visible
+                inner.push(item)
+            }
+            addTiledLayers(inner, map, depth + 1)?
+        } else if layer.type == "tilelayer" {
+            match tiledTiles(layer, map) {
+                Ok(item) => map.layers.push(item)
+                Err(error) => { return Err("layer ${layer.name}: ${error}") }
+            }
+        } else if layer.type == "objectgroup" {
+            let result = EntityLayer(layer.name)
+            result.visible = layer.visible
+            result.properties = tiledProperties(layer.properties)
+            for item in layer.objects { result.entities.push(tiledEntity(item, layer)?) }
+            map.entityLayers.push(result)
+        }
+    }
+    return Ok(map.layers.length)
+}
+
+/// Read a map that Tiled saved or exported as JSON (`.tmj`). When `missing` names tileset
+/// files, load them and pass their text to `addTileset`.
+fn parseTiled(text: String) -> core.Result<Map, String> {
+    let data = json.decode<TiledMap>(text)?
+    let map = Map("", data.width, data.height, data.tilewidth, data.tileheight)
+    map.orientation = data.orientation
+    map.properties = tiledProperties(data.properties)
+    for tileset in data.tilesets { map.tilesets.push(tiledTileset(tileset)?) }
+    addTiledLayers(data.layers, map, 0)?
+    return Ok(map)
+}
+
+// LDtk names many fields with a leading `__`, so its objects are read field by field.
+
+private class Reader {
+    var fields: collections.Map<String, json.Value>
+    var path: String
+
+    fn value(name: String) -> json.Value {
+        return core.valueOr(this.fields.get(name), json.Value.Null)
+    }
+    private fn located<T>(result: core.Result<T, String>, name: String) -> core.Result<T, String> {
+        return match result { Ok(value) => Ok(value), Err(error) => Err("${this.path}.${name}: ${error}") }
+    }
+    fn integer(name: String) -> core.Result<Int, String> {
+        return this.located<Int>(json.asInt(this.value(name)), name)
+    }
+    fn number(name: String, fallback: Float) -> core.Result<Float, String> {
+        if this.value(name) == json.Value.Null { return Ok(fallback) }
+        return this.located<Float>(json.asFloat(this.value(name)), name)
+    }
+    fn text(name: String) -> String {
+        return match this.value(name) { Text(value) => value, _ => "" }
+    }
+    fn flag(name: String, fallback: Bool) -> Bool {
+        return match this.value(name) { Boolean(value) => value, _ => fallback }
+    }
+    fn integers(name: String) -> core.Result<[Int], String> {
+        if this.value(name) == json.Value.Null { let none: [Int] = []; return Ok(none) }
+        return this.located<[Int]>(json.fromValue<[Int]>(this.value(name)), name)
+    }
+    fn child(name: String) -> core.Result<Reader, String> {
+        return open(this.value(name), "${this.path}.${name}")
+    }
+    fn children(name: String) -> core.Result<[Reader], String> {
+        let result: [Reader] = []
+        match this.value(name) {
+            Array(items) => {
+                for i in 0..items.length {
+                    result.push(open(items[i], "${this.path}.${name}[${i}]")?)
+                }
+            }
+            Null => {}
+            _ => { return Err("${this.path}.${name}: expected an array") }
+        }
+        return Ok(result)
+    }
+}
+
+private fn open(value: json.Value, path: String) -> core.Result<Reader, String> {
+    return match value {
+        Object(fields) => Ok(Reader(fields, path))
+        _ => Err("${path}: expected an object")
+    }
+}
+
+private fn ldtkFields(items: [Reader]) -> Properties {
+    let result = Properties()
+    for item in items { result.values.set(item.text("__identifier"), item.value("__value")) }
+    return result
+}
+
+private class LdtkTilesets {
+    var byId = collections.Map<Int, Tileset>()
+    var all: [Tileset] = []
+}
+
+private fn ldtkTilesets(root: Reader) -> core.Result<LdtkTilesets, String> {
+    let result = LdtkTilesets()
+    var first = 1
+    for item in root.child("defs")?.children("tilesets")? {
+        let size = item.integer("tileGridSize")?
+        let columns = item.integer("__cWid")?
+        let count = columns * item.integer("__cHei")?
+        let tileset = Tileset(first, item.text("identifier"), item.text("relPath"), size, size,
+            columns, count, item.integer("padding")?, item.integer("spacing")?)
+        for tile in item.children("customData")? {
+            let values = Properties()
+            values.values.set("data", tile.value("data"))
+            tileset.tiles.set(tile.integer("tileId")?, values)
+        }
+        first += math.maxInt(count, 1)
+        result.byId.set(item.integer("uid")?, tileset)
+        result.all.push(tileset)
+    }
+    return Ok(result)
+}
+
+// Rules can stack several tiles in one cell. Each further tile goes to another layer.
+private fn ldtkTiles(layer: Reader, tilesets: LdtkTilesets, size: Int,
+    blank: fn() -> TileLayer) -> core.Result<[TileLayer], String> {
+    let result: [TileLayer] = []
+    var tiles = layer.children("gridTiles")?
+    if tiles.length == 0 { tiles = layer.children("autoLayerTiles")? }
+    if tiles.length == 0 { return Ok(result) }
+    let tileset = match tilesets.byId.get(layer.integer("__tilesetDefUid")?) {
+        Some(value) => value
+        None => Tileset(0)
+    }
+    if tileset.first == 0 { return Err("${layer.path}: unknown tileset") }
+    for tile in tiles {
+        let position = tile.integers("px")?
+        if position.length != 2 { return Err("${tile.path}.px: expected two numbers") }
+        let x = math.floorDiv(position[0], size)
+        let y = math.floorDiv(position[1], size)
+        let id = tileset.first + tile.integer("t")?
+        let flip = tile.integer("f")?
+        var level = 0
+        while true {
+            if level == result.length { result.push(blank()) }
+            let target = result[level]
+            if x < 0 || y < 0 || x >= target.width || y >= target.height { break }
+            let cell = y * target.width + x
+            if target.cells[cell] == 0 {
+                target.cells[cell] = id
+                if flip != 0 {
+                    if target.flips.length == 0 {
+                        for _ in 0..target.cells.length { target.flips.push(0) }
+                    }
+                    target.flips[cell] = flip
+                }
+                break
+            }
+            level += 1
+        }
+    }
+    return Ok(result)
+}
+
+/// All levels of an LDtk project. Every level lists the tilesets of the whole project.
+class Project {
+    var levels: [Map] = []
+
+    fn level(name: String) -> core.Option<Map> {
+        for level in this.levels { if level.name == name { return Some(level) } }
+        return None
+    }
+}
+
+/// Read an LDtk project (`.ldtk`). Values of an IntGrid layer become a tile layer with the
+/// suffix `.values`, which is invisible and holds the numbers from the editor.
+fn parseLdtk(text: String) -> core.Result<Project, String> {
+    let root = open(json.parse(text)?, "$")?
+    if root.flag("externalLevels", false) {
+        return Err("levels in separate files are not supported. Turn that project setting off")
+    }
+    let tilesets = ldtkTilesets(root)?
+    let project = Project()
+    let levels = root.children("levels")?
+    for world in root.children("worlds")? {
+        for level in world.children("levels")? { levels.push(level) }
+    }
+    for level in levels {
+        let map = Map(level.text("identifier"))
+        map.worldX = level.integer("worldX")?
+        map.worldY = level.integer("worldY")?
+        map.tilesets = tilesets.all
+        map.properties = ldtkFields(level.children("fieldInstances")?)
+        let layers = level.children("layerInstances")?
+        // LDtk lists the front layer first.
+        for i in 0..layers.length { addLdtkLayer(map, layers[layers.length - 1 - i], tilesets)? }
+        project.levels.push(map)
+    }
+    return Ok(project)
+}
+
+private fn addLdtkLayer(map: Map, layer: Reader, tilesets: LdtkTilesets) -> core.Result<Int, String> {
+    let name = layer.text("__identifier")
+    let width = layer.integer("__cWid")?
+    let height = layer.integer("__cHei")?
+    let size = layer.integer("__gridSize")?
+    let count = cellCount(width, height)?
+    if size < 1 { return Err("${layer.path}.__gridSize: expected a positive number") }
+    let offsetX = layer.number("__pxTotalOffsetX", 0)?
+    let offsetY = layer.number("__pxTotalOffsetY", 0)?
+    let opacity = layer.number("__opacity", 1)?
+    let visible = layer.flag("visible", true)
+    if map.tileWidth == 0 || size < map.tileWidth {
+        map.width = width
+        map.height = height
+        map.tileWidth = size
+        map.tileHeight = size
+    }
+    if layer.text("__type") == "Entities" {
+        let result = EntityLayer(name)
+        result.visible = visible
+        for item in layer.children("entityInstances")? {
+            let kind = item.text("__identifier")
+            let place = item.integers("px")?
+            if place.length != 2 { return Err("${item.path}.px: expected two numbers") }
+            var pivot = [0.0, 0.0]
+            match json.fromValue<[Float]>(item.value("__pivot")) {
+                Ok(value) => { if value.length == 2 { pivot = value } }
+                Err(_) => {}
+            }
+            let wide = item.number("width", 0)?
+            let high = item.number("height", 0)?
+            let entity = Entity(item.text("iid"), kind, kind, place[0] + offsetX - pivot[0] * wide,
+                place[1] + offsetY - pivot[1] * high, wide, high)
+            entity.properties = ldtkFields(item.children("fieldInstances")?)
+            result.entities.push(entity)
+        }
+        map.entityLayers.push(result)
+        return Ok(1)
+    }
+    let blank = fn() -> TileLayer {
+        let cells: [Int] = []
+        for _ in 0..count { cells.push(0) }
+        let none: [Int] = []
+        return TileLayer(name, width, height, cells, none, size, size, offsetX, offsetY, opacity,
+            visible)
+    }
+    let values = layer.integers("intGridCsv")?
+    if values.length > 0 {
+        if values.length != count { return Err("${layer.path}.intGridCsv: expected ${count} values") }
+        let grid = blank()
+        grid.name = name + ".values"
+        grid.cells = values
+        grid.visible = false
+        map.layers.push(grid)
+    }
+    for item in ldtkTiles(layer, tilesets, size, blank)? { map.layers.push(item) }
+    return Ok(1)
+}
+
+private fn tiled(layers: String, more: String = "") -> core.Result<Map, String> {
+    return parseTiled("{\"width\":3,\"height\":2,\"tilewidth\":16,\"tileheight\":8," +
+        "\"infinite\":false,\"orientation\":\"orthogonal\",\"version\":\"1.10\"" + more +
+        ",\"layers\":[" + layers + "]}")
+}
+
+private fn problem<T>(result: core.Result<T, String>) -> String {
+    return match result { Ok(_) => "", Err(error) => error }
+}
+
+private fn same(cells: [Int], text: String) -> Bool {
+    let parts: [String] = []
+    for id in cells { parts.push(str(id)) }
+    return strings.join(parts, ",") == text
+}
+
+private const Ground = "{\"type\":\"tilelayer\",\"name\":\"ground\",\"width\":3,\"height\":2," +
+    "\"opacity\":0.5,\"visible\":true,\"x\":0,\"y\":0,\"id\":1,"
+
+test "Tiled layers" {
+    let sets = ",\"tilesets\":[{\"firstgid\":1,\"name\":\"a\",\"image\":\"a.png\",\"tilewidth\":16," +
+        "\"tileheight\":8,\"columns\":2,\"tilecount\":4,\"margin\":0,\"spacing\":0,\"tiles\":[{\"id\":2," +
+        "\"properties\":[{\"name\":\"solid\",\"type\":\"bool\",\"value\":true}]}]}," +
+        "{\"firstgid\":5,\"source\":\"b.tsj\"}]"
+    let group = "{\"type\":\"group\",\"name\":\"g\",\"opacity\":0.5,\"visible\":false,\"offsetx\":4," +
+        "\"layers\":[" + Ground + "\"offsety\":2,\"encoding\":\"base64\",\"compression\":\"\"," +
+        "\"data\":\"AQAAAAIAAAADAACABAAAQAUAACAAAAAA\"}]}"
+    match tiled(Ground + "\"data\":[1,2,0,3,5,6]}," + group, sets) {
+        Err(error) => assert(false, error)
+        Ok(map) => {
+            assert(map.width == 3 && map.tileHeight == 8 && map.layers.length == 2, "map")
+            let ground = map.layers[0]
+            assert(ground.at(1, 1) == 5 && ground.at(3, 0) == 0 && ground.opacity == 0.5, "cells")
+            assert(ground.flips.length == 0 && same(ground.using(map.tilesets[0]), "1,2,0,3,0,0"), "")
+            assert(map.tileProperties(3).flag("solid") && !map.tileProperties(1).has("solid"), "")
+            let inner = map.layers[1]
+            assert(same(inner.cells, "1,2,3,4,5,0") && same(inner.flips, "0,0,1,2,4,0"), "flips")
+            assert(inner.offsetX == 4 && inner.offsetY == 2 && !inner.visible, "group")
+            assert(inner.opacity == 0.25, "group opacity")
+            assert(strings.join(map.missing()) == "b.tsj", "external tileset")
+            let other = "{\"name\":\"b\",\"image\":\"b.png\",\"tilecount\":9,\"columns\":3}"
+            assert(problem(map.addTileset("b.tsj", other)) == "" && map.missing().length == 0, "")
+            assert(map.tilesets[1].first == 5 && same(ground.using(map.tilesets[1]), "0,0,0,0,1,2"), "")
+            match map.tileset(13) { Some(set) => assert(set.name == "b", "last"), None => assert(false, "") }
+            assert(map.tileset(14) == core.Option<Tileset>.None, "past the end")
+        }
+    }
+}
+
+test "infinite Tiled maps" {
+    let chunk = "\"width\":2,\"height\":1,\"data\":"
+    let layer = Ground + "\"chunks\":[{\"x\":-2,\"y\":-1," + chunk + "[1,2]},{\"x\":0,\"y\":0," + chunk + "[3,4]}]}"
+    match tiled(layer) {
+        Err(error) => assert(false, error)
+        Ok(map) => {
+            let layer = map.layers[0]
+            assert(layer.width == 4 && same(layer.cells, "1,2,0,0,0,0,3,4"), "joined blocks")
+            assert(layer.offsetX == -32 && layer.offsetY == -8, "origin")
+        }
+    }
+}
+
+test "Tiled objects" {
+    let objects = "{\"type\":\"objectgroup\",\"name\":\"things\",\"offsetx\":10,\"objects\":[" +
+        "{\"id\":1,\"name\":\"start\",\"type\":\"spawn\",\"x\":1.5,\"y\":2,\"point\":true}," +
+        "{\"id\":2,\"name\":\"\",\"type\":\"zone\",\"x\":0,\"y\":0,\"polygon\":[{\"x\":0,\"y\":0}," +
+        "{\"x\":5,\"y\":5}],\"properties\":[{\"name\":\"hp\",\"value\":3},{\"name\":\"who\",\"value\":\"x\"}]}," +
+        "{\"id\":3,\"type\":\"spawn\",\"x\":0,\"y\":16,\"gid\":2147483650,\"width\":16,\"height\":16}," +
+        "{\"id\":4,\"type\":\"sign\",\"text\":{\"text\":\"Hello\",\"wrap\":true}}]}"
+    match tiled(objects) {
+        Err(error) => assert(false, error)
+        Ok(map) => {
+            let spawns = map.entities("spawn")
+            assert(spawns.length == 2 && spawns[0].x == 11.5 && spawns[0].shape == "point", "spawn")
+            assert(spawns[1].tile == 2 && spawns[1].shape == "tile", "tile object")
+            let zone = map.entities("zone")[0]
+            assert(zone.points[1] == (5.0, 5.0) && zone.properties.integer("hp") == 3, "polygon")
+            assert(zone.properties.text("who") == "x" && zone.properties.number("no", 2) == 2, "")
+            assert(map.entities("sign")[0].text == "Hello", "text")
+        }
+    }
+}
+
+test "Tiled errors" {
+    assert(strings.contains(problem(parseTiled("{}")), "$.width"), "missing field")
+    assert(problem(parseTiled("nope")) != "", "not JSON")
+    assert(problem(tiled(Ground + "\"data\":[1]}")) == "layer ground: expected 6 cells, not 1", "")
+    assert(strings.contains(problem(tiled(Ground +
+        "\"encoding\":\"base64\",\"compression\":\"zstd\",\"data\":\"\"}")), "uncompressed"), "")
+    assert(strings.contains(problem(tiled(
+        "{\"type\":\"objectgroup\",\"objects\":[{\"id\":7,\"template\":\"a.tj\"}]}")), "object 7"), "")
+}
+
+private fn ldtk(layers: String) -> core.Result<Project, String> {
+    return parseLdtk("{\"externalLevels\":false,\"defs\":{\"tilesets\":[{\"uid\":7,\"identifier\":\"Art\"," +
+        "\"relPath\":\"art.png\",\"tileGridSize\":8,\"__cWid\":4,\"__cHei\":4,\"padding\":0,\"spacing\":0," +
+        "\"customData\":[{\"tileId\":3,\"data\":\"ice\"}]}]},\"levels\":[{\"identifier\":\"Level_0\"," +
+        "\"worldX\":-8,\"worldY\":16,\"fieldInstances\":[{\"__identifier\":\"music\",\"__value\":\"cave\"}]," +
+        "\"layerInstances\":[" + layers + "]}]}")
+}
+
+private fn ldtkLayer(name: String, kind: String, more: String) -> String {
+    return "{\"__identifier\":\"${name}\",\"__type\":\"${kind}\",\"__cWid\":2,\"__cHei\":2," +
+        "\"__gridSize\":8,\"__opacity\":1,\"__pxTotalOffsetX\":0,\"__pxTotalOffsetY\":0," +
+        "\"visible\":true,\"__tilesetDefUid\":7," + more + "}"
+}
+
+test "LDtk projects" {
+    let entities = ldtkLayer("Things", "Entities", "\"entityInstances\":[{\"__identifier\":\"Player\"," +
+        "\"iid\":\"abc\",\"px\":[8,16],\"width\":8,\"height\":16,\"__pivot\":[0.5,1]," +
+        "\"fieldInstances\":[{\"__identifier\":\"hp\",\"__value\":5}]}]")
+    let walls = ldtkLayer("Walls", "IntGrid", "\"intGridCsv\":[1,0,0,2],\"autoLayerTiles\":[" +
+        "{\"px\":[0,0],\"src\":[0,0],\"f\":0,\"t\":3},{\"px\":[0,0],\"src\":[0,0],\"f\":2,\"t\":4}," +
+        "{\"px\":[8,8],\"src\":[0,0],\"f\":1,\"t\":0}]")
+    match ldtk(entities + "," + walls) {
+        Err(error) => assert(false, error)
+        Ok(project) => {
+            match project.level("Level_0") {
+                None => assert(false, "level")
+                Some(map) => {
+                    assert(map.worldX == -8 && map.width == 2 && map.tileWidth == 8, "size")
+                    assert(map.properties.text("music") == "cave", "level field")
+                    assert(map.layers.length == 3, "values and two stacked layers")
+                    assert(map.layers[0].name == "Walls.values" && same(map.layers[0].cells, "1,0,0,2"), "")
+                    assert(same(map.layers[1].cells, "4,0,0,1") && same(map.layers[1].flips, "0,0,0,1"), "")
+                    assert(same(map.layers[2].cells, "5,0,0,0") && same(map.layers[2].flips, "2,0,0,0"), "")
+                    assert(map.tileProperties(4).text("data") == "ice", "custom data")
+                    let player = map.entities("Player")[0]
+                    assert(player.x == 4 && player.y == 0 && player.properties.integer("hp") == 5, "")
+                }
+            }
+        }
+    }
+    assert(problem(ldtk(ldtkLayer("W", "IntGrid", "\"intGridCsv\":[1]"))) ==
+        "$.levels[0].layerInstances[0].intGridCsv: expected 4 values", "error with its place")
+    assert(strings.contains(problem(parseLdtk("{\"externalLevels\":true}")), "separate files"), "")
+}
